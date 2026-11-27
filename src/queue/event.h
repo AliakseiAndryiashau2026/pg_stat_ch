@@ -16,10 +16,8 @@
 // 4. FAST COPY: memcpy() of 2KB is ~20ns on modern CPUs with cache. Variable-length
 //    would require copying arbitrary amounts of data under lock.
 //
-// ALTERNATIVE CONSIDERED: pg_stat_monitor uses DSA (Dynamic Shared Area) for
-// variable-length query text. This allows unlimited query length but adds complexity
-// with DSA allocation, OOM handling, and pointer management. For telemetry/metrics,
-// 2KB query text is sufficient - we don't need full query text for aggregation.
+// Each cap below also bounds how much of PschRingEntry's shared DSA pool one
+// query can consume, so no single query can starve others.
 #ifndef PG_STAT_CH_SRC_QUEUE_EVENT_H_
 #define PG_STAT_CH_SRC_QUEUE_EVENT_H_
 
@@ -45,11 +43,16 @@ extern "C" {
 // Maximum error message length (truncated if longer)
 #define PSCH_MAX_ERR_MSG_LEN 2048
 
+// Maximum length of the relations blob (layout in relations_collect.c,
+// CollectRelations), truncated on overflow like query text -- truncation is
+// self-flagged.
+#define PSCH_MAX_RELATIONS_LEN 1024
+
 // Maximum application name length
-#define PSCH_MAX_APP_NAME_LEN (NAMEDATALEN - 1)
+#define PSCH_MAX_APP_NAME_LEN NAMEDATALEN
 
 // Maximum client address length
-#define PSCH_MAX_CLIENT_ADDR_LEN (INET6_ADDRSTRLEN - 1)
+#define PSCH_MAX_CLIENT_ADDR_LEN INET6_ADDRSTRLEN
 
 // Command type values (matching PostgreSQL's CmdType enum)
 typedef enum PschCmdType {
@@ -96,16 +99,16 @@ typedef struct PschEvent {
   uint64 duration_us;    // Execution duration in microseconds
 
   // Identity
-  Oid dbid;              // Database OID
-  Oid userid;            // User OID
-  char datname[64];      // Database name (NAMEDATALEN=64, resolved at capture)
-  uint8 datname_len;     // Actual length
-  char username[64];     // User name (NAMEDATALEN=64, resolved at capture)
-  uint8 username_len;    // Actual length
-  int32 pid;             // Backend process ID
-  uint64 queryid;        // Query ID (from pg_stat_statements)
-  bool top_level;        // True if this is a top-level query
-  PschCmdType cmd_type;  // Command type (SELECT, UPDATE, etc.)
+  Oid dbid;                    // Database OID
+  Oid userid;                  // User OID
+  char datname[NAMEDATALEN];   // Database name, resolved at capture
+  uint8 datname_len;           // Actual length
+  char username[NAMEDATALEN];  // User name, resolved at capture
+  uint8 username_len;          // Actual length
+  int32 pid;                   // Backend process ID
+  uint64 queryid;              // Query ID (from pg_stat_statements)
+  bool top_level;              // True if this is a top-level query
+  PschCmdType cmd_type;        // Command type (SELECT, UPDATE, etc.)
 
   // Results
   uint64 rows;  // Number of rows affected/returned
@@ -152,22 +155,30 @@ typedef struct PschEvent {
   int16 parallel_workers_launched;
 
   // Error info (from emit_log_hook)
-  char err_sqlstate[6];    // SQLSTATE code (e.g., "42P01")
+  char err_sqlstate[5];    // SQLSTATE code (e.g., "42P01"), unterminated, zeroed when unset
   uint8 err_elevel;        // Error level (0=success, 19=WARNING, 21=ERROR, 22=FATAL)
-  uint8 _padding3;         // Alignment
   uint16 err_message_len;  // Actual length of error message
 
   // Client context
-  char application_name[64];   // Application name (NAMEDATALEN=64)
+  char application_name[PSCH_MAX_APP_NAME_LEN];
   uint8 application_name_len;  // Actual length
-  char client_addr[46];        // Client IP address (INET6_ADDRSTRLEN=46)
-  uint8 client_addr_len;       // Actual length
-  uint16 query_len;            // Actual length of query text
+  char client_addr[PSCH_MAX_CLIENT_ADDR_LEN];
+  uint8 client_addr_len;  // Actual length
+  uint16 query_len;       // Actual length of query text
+  uint16 relations_len;   // Actual length of relations blob (0 if not recorded:
+                          // feature off, utility statement, or error event)
+  // Keeps the fixed prefix's tail 8-byte aligned so it stays byte-identical
+  // to PschRingEntry's (dsa_pointer needs 8-byte alignment; char[] doesn't).
+  uint8 _padding4[6];
 
   // Variable-length text fields — kept last so the fixed-size prefix can be
   // block-copied between PschEvent and PschRingEntry with a single memcpy.
+  // All copied as raw bytes with no encoding conversion -- assumes UTF-8.
+  // A real fix needs pg_do_encoding_conversion() per field plus a test
+  // matrix across non-UTF-8/ICU locales; left as a documented gap for now.
   char err_message[PSCH_MAX_ERR_MSG_LEN];  // Error message text (truncated if necessary)
-  char query[PSCH_MAX_QUERY_LEN];          // Query text (null-terminated)
+  char query[PSCH_MAX_QUERY_LEN];          // Query text, unterminated, see query_len
+  char relations[PSCH_MAX_RELATIONS_LEN];  // See CollectRelations in relations_collect.c for layout.
 } PschEvent;
 
 // Ensure the struct has expected size characteristics
